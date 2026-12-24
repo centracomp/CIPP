@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ApiGetCall, ApiPostCall } from "../api/ApiCall";
+import { menuPageByPath } from "../utils/menu-pages";
 
-const SETTINGS_STORAGE_KEY = "app.settings";
+export const MAX_BOOKMARKS = 50;
 
 const sanitizeBookmark = (bookmark) => {
   if (!bookmark || typeof bookmark !== "object") {
@@ -27,6 +28,8 @@ const sanitizeBookmark = (bookmark) => {
     ...bookmark,
     path,
     label,
+    // The page's top-level menu section; pages outside the menu keep what was saved
+    category: menuPageByPath.get(path)?.category ?? bookmark.category,
   };
 };
 
@@ -41,47 +44,6 @@ const normalizeBookmarks = (value) => {
   }
 
   return [];
-};
-
-const getLocalStoredBookmarks = () => {
-  if (typeof window === "undefined") {
-    return [];
-  }
-
-  try {
-    const restored = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!restored) {
-      return [];
-    }
-
-    const parsed = JSON.parse(restored);
-    return normalizeBookmarks(parsed?.bookmarks);
-  } catch {
-    return [];
-  }
-};
-
-const clearLocalStoredBookmarks = () => {
-  if (typeof window === "undefined") {
-    return;
-  }
-
-  try {
-    const restored = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!restored) {
-      return;
-    }
-
-    const parsed = JSON.parse(restored);
-    if (!parsed || typeof parsed !== "object" || !Object.prototype.hasOwnProperty.call(parsed, "bookmarks")) {
-      return;
-    }
-
-    delete parsed.bookmarks;
-    window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(parsed));
-  } catch {
-    return;
-  }
 };
 
 const getBookmarksFromSettings = (settingsData) => {
@@ -100,10 +62,14 @@ const getBookmarksFromSettings = (settingsData) => {
   return [];
 };
 
+// Groups an admin assigned to everyone or to one of this user's roles; read-only here
+const getOrgBookmarkGroups = (settingsData) =>
+  (Array.isArray(settingsData?.OrgBookmarks) ? settingsData.OrgBookmarks : [])
+    .map((group) => ({ name: group?.name, bookmarks: normalizeBookmarks(group?.bookmarks) }))
+    .filter((group) => group.name && group.bookmarks.length > 0);
+
 export const useUserBookmarks = () => {
   const queryClient = useQueryClient();
-  const localMigrationComplete = useRef(false);
-  const localMigrationInFlight = useRef(false);
 
   const userSettings = ApiGetCall({
     url: "/api/ListUserSettings",
@@ -119,13 +85,31 @@ export const useUserBookmarks = () => {
     relatedQueryKeys: "userSettings",
   });
 
-  const bookmarks = useMemo(() => {
+  const orgBookmarkGroups = useMemo(
+    () => getOrgBookmarkGroups(userSettings.data),
+    [userSettings.data]
+  );
+  const orgPaths = useMemo(
+    () => new Set(orgBookmarkGroups.flatMap((group) => group.bookmarks.map((b) => b.path))),
+    [orgBookmarkGroups]
+  );
+
+  const savedBookmarks = useMemo(() => {
     return getBookmarksFromSettings(userSettings.data);
   }, [userSettings.data]);
+  // A page an organisation group already lists shows once, in that group
+  const bookmarks = useMemo(
+    () => savedBookmarks.filter((bookmark) => !orgPaths.has(bookmark.path)),
+    [savedBookmarks, orgPaths]
+  );
 
   const persistBookmarks = useCallback(
     (nextBookmarks, callbacks = {}) => {
-      const safeBookmarks = normalizeBookmarks(nextBookmarks);
+      // Keep the user's own copies of organisation pages so they return if the group drops them
+      const safeBookmarks = [
+        ...normalizeBookmarks(nextBookmarks).filter((bookmark) => !orgPaths.has(bookmark.path)),
+        ...savedBookmarks.filter((bookmark) => orgPaths.has(bookmark.path)),
+      ];
 
       queryClient.setQueryData(["userSettings"], (previous) => ({
         ...(previous || {}),
@@ -153,7 +137,7 @@ export const useUserBookmarks = () => {
 
       return true;
     },
-    [auth.data?.clientPrincipal?.userDetails, queryClient, saveBookmarksPost]
+    [auth.data?.clientPrincipal?.userDetails, queryClient, saveBookmarksPost, orgPaths, savedBookmarks]
   );
 
   const setBookmarks = useCallback(
@@ -163,46 +147,47 @@ export const useUserBookmarks = () => {
     [persistBookmarks]
   );
 
-  useEffect(() => {
-    if (localMigrationComplete.current || localMigrationInFlight.current) {
-      return;
-    }
+  const isBookmarked = useCallback(
+    (path) => bookmarks.some((bookmark) => bookmark.path === path),
+    [bookmarks]
+  );
 
-    if (!auth.data?.clientPrincipal?.userDetails) {
-      return;
-    }
+  const isOrgBookmark = useCallback((path) => orgPaths.has(path), [orgPaths]);
 
-    if (bookmarks.length > 0) {
-      localMigrationComplete.current = true;
-      return;
-    }
+  // Bookmarks are keyed on path alone, so adding and removing are the same gesture. Returns the
+  // action taken so callers can react to hitting the cap instead of silently doing nothing.
+  const toggleBookmark = useCallback(
+    (bookmark) => {
+      if (!bookmark?.path) {
+        return "invalid";
+      }
 
-    const localBookmarks = getLocalStoredBookmarks();
-    if (localBookmarks.length === 0) {
-      localMigrationComplete.current = true;
-      return;
-    }
+      if (orgPaths.has(bookmark.path)) {
+        return "organisation";
+      }
 
-    localMigrationInFlight.current = true;
-    const didPost = persistBookmarks(localBookmarks, {
-      onSuccess: () => {
-        clearLocalStoredBookmarks();
-        localMigrationInFlight.current = false;
-        localMigrationComplete.current = true;
-      },
-      onError: () => {
-        localMigrationInFlight.current = false;
-      },
-    });
+      if (bookmarks.some((existing) => existing.path === bookmark.path)) {
+        setBookmarks(bookmarks.filter((existing) => existing.path !== bookmark.path));
+        return "removed";
+      }
 
-    if (!didPost) {
-      localMigrationInFlight.current = false;
-    }
-  }, [auth.data?.clientPrincipal?.userDetails, bookmarks.length, persistBookmarks]);
+      if (bookmarks.length >= MAX_BOOKMARKS) {
+        return "limit";
+      }
+
+      setBookmarks([...bookmarks, bookmark]);
+      return "added";
+    },
+    [bookmarks, setBookmarks, orgPaths]
+  );
 
   return {
     bookmarks,
+    orgBookmarkGroups,
+    isOrgBookmark,
     setBookmarks,
+    isBookmarked,
+    toggleBookmark,
     isLoading: userSettings.isLoading,
     isSaving: saveBookmarksPost.isPending,
   };
